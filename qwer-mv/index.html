@@ -40,6 +40,11 @@
   var soundAttempts = 0;
   var lastUnmuteAt = 0;
   var mutedBlocked = false;
+  var lastMutedState = null;
+  var mutePollTimer = null;
+  var errorRetries = 0;
+  var retryBaseTime = 0;
+  var lastKnownTime = 0;
   var desiredVolume = 100;
 
   function showMsg(text) {
@@ -70,9 +75,36 @@
   function startPlayback() {
     if (!player || !ready) { wantPlay = true; return; }
     try {
-      player.mute();
+      // Once the user has unmuted inside this iframe, keep the sound:
+      // only mute-start while sound has never been unlocked.
+      if (!unmuted) player.mute();
       player.playVideo();
     } catch (e) {}
+  }
+
+  // YouTube has no mute-change event, and tapping the volume key inside
+  // the player does not fire a state change. Poll isMuted() so the parent
+  // learns about manual unmute/mute right away (e.g. to auto-hide the
+  // sound card once the user opens the sound).
+  function pollMute() {
+    if (!player || !ready) return;
+    var m;
+    try {
+      m = player.isMuted();
+      var t = player.getCurrentTime ? player.getCurrentTime() : 0;
+      if (t) lastKnownTime = t;
+    } catch (e) { return; }
+    if (lastMutedState !== null && m !== lastMutedState) {
+      if (!m) {
+        unmuted = true;
+        mutedBlocked = false;
+        stopSoundRetries();
+      } else {
+        unmuted = false;
+      }
+      post('playing');
+    }
+    lastMutedState = m;
   }
 
   function stopSoundRetries() {
@@ -101,6 +133,7 @@
       try { stillMuted = player.isMuted(); } catch (e) {}
       if (!stillMuted) {
         unmuted = true;
+        lastMutedState = false;
         stopSoundRetries();
         post('playing');
         return;
@@ -137,6 +170,7 @@
       events: {
         onReady: function () {
           ready = true;
+          if (!mutePollTimer) mutePollTimer = setInterval(pollMute, 500);
           post('ready');
           var pending = queued;
           queued = [];
@@ -147,8 +181,15 @@
           var S = YT.PlayerState;
           if (ev.data === S.PLAYING) {
             hideMsg();
+            // Playback recovered and progressed well past the retry point:
+            // clear the error-retry budget.
+            try {
+              var nowT = player.getCurrentTime ? player.getCurrentTime() : 0;
+              if (nowT > retryBaseTime + 10) errorRetries = 0;
+            } catch (e) {}
             var isMutedNow = false;
             try { isMutedNow = player.isMuted(); } catch (e) {}
+            lastMutedState = isMutedNow;
             if (!isMutedNow) {
               unmuted = true;
               mutedBlocked = false;
@@ -178,6 +219,21 @@
           }
         },
         onError: function (ev) {
+          // Error 5 (HTML5 player error) is often transient: reload the
+          // same video near the last known position a few times before
+          // giving up, instead of stopping mid-song.
+          if (ev.data === 5 && currentVideoId && errorRetries < 3) {
+            errorRetries += 1;
+            retryBaseTime = lastKnownTime || pendingStart || 0;
+            post('buffering', { retrying: true, code: 5 });
+            setTimeout(function () {
+              try {
+                if (!unmuted) player.mute();
+                player.loadVideoById({ videoId: currentVideoId, startSeconds: retryBaseTime });
+              } catch (e) {}
+            }, 800 * errorRetries);
+            return;
+          }
           showMsg('播放錯誤 ' + ev.data);
           post('error', { code: ev.data });
         }
@@ -191,8 +247,14 @@
       case 'load':
         currentVideoId = cmd.videoId || currentVideoId;
         pendingStart = cmd.startSeconds || 0;
-        unmuted = false;
+        // Keep the unmuted flag across track switches: if the user already
+        // opened the sound in this iframe, the next track should stay
+        // audible instead of mute-starting again. The flag is corrected by
+        // actual isMuted() readings (PLAYING handler and pollMute).
         mutedBlocked = false;
+        errorRetries = 0;
+        retryBaseTime = pendingStart || 0;
+        lastKnownTime = pendingStart || 0;
         stopSoundRetries();
         wantPlay = cmd.autoplay !== false;
         hideMsg();
@@ -203,7 +265,7 @@
         } else {
           try {
             if (wantPlay) {
-              player.mute();
+              if (!unmuted) player.mute();
               player.loadVideoById({ videoId: currentVideoId, startSeconds: pendingStart });
             } else {
               player.cueVideoById({ videoId: currentVideoId, startSeconds: pendingStart });
