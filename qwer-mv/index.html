@@ -40,6 +40,7 @@
   var soundAttempts = 0;
   var lastUnmuteAt = 0;
   var mutedBlocked = false;
+  var desiredVolume = 100;
 
   function showMsg(text) {
     var el = document.getElementById('msg');
@@ -58,6 +59,7 @@
         msg.currentTime = player.getCurrentTime ? player.getCurrentTime() : 0;
         msg.duration = player.getDuration ? player.getDuration() : 0;
         msg.muted = player.isMuted ? player.isMuted() : false;
+        msg.volume = player.getVolume ? player.getVolume() : desiredVolume;
       }
     } catch (e) {}
     if (window.parent && window.parent !== window) {
@@ -83,7 +85,7 @@
       if (player.isMuted()) {
         lastUnmuteAt = Date.now();
         player.unMute();
-        player.setVolume(100);
+        player.setVolume(desiredVolume);
       }
     } catch (e) {}
   }
@@ -225,6 +227,28 @@
         break;
       case 'seek':
         if (player && ready) { try { player.seekTo(cmd.startSeconds || 0, true); } catch (e) {} }
+        break;
+      case 'mute':
+        stopSoundRetries();
+        if (player && ready) { try { player.mute(); } catch (e) {} }
+        post('volume');
+        break;
+      case 'unmute':
+        mutedBlocked = false;
+        tryUnmute();
+        ensureSound();
+        break;
+      case 'volume':
+        desiredVolume = Math.max(0, Math.min(100, cmd.level == null ? 100 : cmd.level));
+        if (desiredVolume === 0) {
+          stopSoundRetries();
+          if (player && ready) { try { player.mute(); } catch (e) {} }
+        } else {
+          mutedBlocked = false;
+          tryUnmute();
+          if (player && ready) { try { player.setVolume(desiredVolume); } catch (e) {} }
+          ensureSound();
+        }
         break;
     }
   }
