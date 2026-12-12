@@ -118,6 +118,8 @@
         rel: 0,
         modestbranding: 1,
         origin: location.origin,
+        autoplay: wantAutoplay && initialVideoId ? 1 : 0,
+        mute: wantAutoplay && initialVideoId ? 1 : 0,
         start: startSeconds || undefined
       },
       events: {
