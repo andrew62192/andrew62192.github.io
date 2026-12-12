@@ -28,10 +28,13 @@
   var wantAutoplay = params.get('autoplay') === '1';
   var startSeconds = parseInt(params.get('start') || '0', 10) || 0;
 
+  var apiReady = false;
   var player = null;
   var ready = false;
   var queued = [];
   var currentVideoId = initialVideoId;
+  var pendingStart = startSeconds;
+  var wantPlay = wantAutoplay && !!initialVideoId;
   var unmuted = false;
 
   function showMsg(text) {
@@ -58,69 +61,28 @@
   }
 
   function startPlayback() {
-    if (!player || !ready) return;
+    if (!player || !ready) { wantPlay = true; return; }
     try {
       player.mute();
       player.playVideo();
     } catch (e) {}
   }
 
-  function applyCommand(cmd) {
-    if (!cmd || cmd.type !== 'yt-relay-command') return;
-    if (!ready) { queued.push(cmd); return; }
-    try {
-      switch (cmd.command) {
-        case 'play':
-          startPlayback();
-          break;
-        case 'pause':
-          player.pauseVideo();
-          break;
-        case 'stop':
-          player.stopVideo();
-          break;
-        case 'load':
-          currentVideoId = cmd.videoId || currentVideoId;
-          unmuted = false;
-          hideMsg();
-          if (cmd.autoplay === false) {
-            player.cueVideoById({ videoId: currentVideoId, startSeconds: cmd.startSeconds || 0 });
-          } else {
-            player.mute();
-            player.loadVideoById({ videoId: currentVideoId, startSeconds: cmd.startSeconds || 0 });
-          }
-          break;
-        case 'seek':
-          player.seekTo(cmd.startSeconds || 0, true);
-          break;
-      }
-    } catch (e) {}
-  }
-
-  window.addEventListener('message', function (ev) {
-    var data = ev.data;
-    if (!data || typeof data !== 'object') return;
-    applyCommand(data);
-  });
-
-  window.onYouTubeIframeAPIReady = function () {
-    if (!initialVideoId) {
-      showMsg('尚未指定影片');
-      post('cued');
-      // Still create the player so later load commands work.
-    }
+  function ensurePlayer() {
+    if (player || !apiReady || !currentVideoId) return;
+    hideMsg();
     player = new YT.Player('player', {
       width: '100%',
       height: '100%',
-      videoId: initialVideoId || undefined,
+      videoId: currentVideoId,
       playerVars: {
         playsinline: 1,
         rel: 0,
         modestbranding: 1,
         origin: location.origin,
-        autoplay: wantAutoplay && initialVideoId ? 1 : 0,
-        mute: wantAutoplay && initialVideoId ? 1 : 0,
-        start: startSeconds || undefined
+        autoplay: wantPlay ? 1 : 0,
+        mute: wantPlay ? 1 : 0,
+        start: pendingStart || undefined
       },
       events: {
         onReady: function () {
@@ -129,7 +91,7 @@
           var pending = queued;
           queued = [];
           pending.forEach(applyCommand);
-          if (wantAutoplay && initialVideoId) startPlayback();
+          if (wantPlay) startPlayback();
         },
         onStateChange: function (ev) {
           var S = YT.PlayerState;
@@ -156,6 +118,66 @@
         }
       }
     });
+  }
+
+  function applyCommand(cmd) {
+    if (!cmd || cmd.type !== 'yt-relay-command') return;
+    switch (cmd.command) {
+      case 'load':
+        currentVideoId = cmd.videoId || currentVideoId;
+        pendingStart = cmd.startSeconds || 0;
+        unmuted = false;
+        wantPlay = cmd.autoplay !== false;
+        hideMsg();
+        if (!player) {
+          ensurePlayer();
+        } else if (!ready) {
+          queued.push(cmd);
+        } else {
+          try {
+            if (wantPlay) {
+              player.mute();
+              player.loadVideoById({ videoId: currentVideoId, startSeconds: pendingStart });
+            } else {
+              player.cueVideoById({ videoId: currentVideoId, startSeconds: pendingStart });
+            }
+          } catch (e) {}
+        }
+        break;
+      case 'play':
+        wantPlay = true;
+        if (!player) { ensurePlayer(); }
+        else if (!ready) { queued.push(cmd); }
+        else startPlayback();
+        break;
+      case 'pause':
+        wantPlay = false;
+        if (player && ready) { try { player.pauseVideo(); } catch (e) {} }
+        break;
+      case 'stop':
+        wantPlay = false;
+        if (player && ready) { try { player.stopVideo(); } catch (e) {} }
+        break;
+      case 'seek':
+        if (player && ready) { try { player.seekTo(cmd.startSeconds || 0, true); } catch (e) {} }
+        break;
+    }
+  }
+
+  window.addEventListener('message', function (ev) {
+    var data = ev.data;
+    if (!data || typeof data !== 'object') return;
+    applyCommand(data);
+  });
+
+  window.onYouTubeIframeAPIReady = function () {
+    apiReady = true;
+    if (!currentVideoId) {
+      showMsg('尚未指定影片');
+    }
+    ensurePlayer();
+    // Let the parent know the relay script is alive even before a video exists.
+    post('relay-loaded');
   };
 
   var tag = document.createElement('script');
