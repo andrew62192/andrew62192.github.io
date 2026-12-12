@@ -36,6 +36,10 @@
   var pendingStart = startSeconds;
   var wantPlay = wantAutoplay && !!initialVideoId;
   var unmuted = false;
+  var soundRetryTimer = null;
+  var soundAttempts = 0;
+  var lastUnmuteAt = 0;
+  var mutedBlocked = false;
 
   function showMsg(text) {
     var el = document.getElementById('msg');
@@ -53,6 +57,7 @@
       if (player && ready) {
         msg.currentTime = player.getCurrentTime ? player.getCurrentTime() : 0;
         msg.duration = player.getDuration ? player.getDuration() : 0;
+        msg.muted = player.isMuted ? player.isMuted() : false;
       }
     } catch (e) {}
     if (window.parent && window.parent !== window) {
@@ -66,6 +71,49 @@
       player.mute();
       player.playVideo();
     } catch (e) {}
+  }
+
+  function stopSoundRetries() {
+    if (soundRetryTimer) { clearInterval(soundRetryTimer); soundRetryTimer = null; }
+  }
+
+  function tryUnmute() {
+    if (!player || !ready) return;
+    try {
+      if (player.isMuted()) {
+        lastUnmuteAt = Date.now();
+        player.unMute();
+        player.setVolume(100);
+      }
+    } catch (e) {}
+  }
+
+  function ensureSound() {
+    if (!player || !ready) return;
+    stopSoundRetries();
+    soundAttempts = 0;
+    mutedBlocked = false;
+    tryUnmute();
+    soundRetryTimer = setInterval(function () {
+      var stillMuted = false;
+      try { stillMuted = player.isMuted(); } catch (e) {}
+      if (!stillMuted) {
+        unmuted = true;
+        stopSoundRetries();
+        post('playing');
+        return;
+      }
+      soundAttempts += 1;
+      if (soundAttempts >= 8) {
+        stopSoundRetries();
+        if (!mutedBlocked) {
+          mutedBlocked = true;
+          post('muted-blocked');
+        }
+        return;
+      }
+      tryUnmute();
+    }, 600);
   }
 
   function ensurePlayer() {
@@ -97,12 +145,27 @@
           var S = YT.PlayerState;
           if (ev.data === S.PLAYING) {
             hideMsg();
-            if (!unmuted) {
-              try { player.unMute(); player.setVolume(100); } catch (e) {}
+            var isMutedNow = false;
+            try { isMutedNow = player.isMuted(); } catch (e) {}
+            if (!isMutedNow) {
               unmuted = true;
+              mutedBlocked = false;
+              stopSoundRetries();
+            } else if (wantPlay && !mutedBlocked) {
+              ensureSound();
             }
             post('playing');
           } else if (ev.data === S.PAUSED) {
+            // WebKit pauses media when an unmute happens without an in-frame
+            // user gesture: resume muted and tell the parent sound is blocked.
+            if (wantPlay && lastUnmuteAt && Date.now() - lastUnmuteAt < 1500) {
+              stopSoundRetries();
+              if (!mutedBlocked) {
+                mutedBlocked = true;
+                post('muted-blocked');
+              }
+              try { player.mute(); player.playVideo(); } catch (e) {}
+            }
             post('paused');
           } else if (ev.data === S.ENDED) {
             post('ended');
@@ -127,6 +190,8 @@
         currentVideoId = cmd.videoId || currentVideoId;
         pendingStart = cmd.startSeconds || 0;
         unmuted = false;
+        mutedBlocked = false;
+        stopSoundRetries();
         wantPlay = cmd.autoplay !== false;
         hideMsg();
         if (!player) {
